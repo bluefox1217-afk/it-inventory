@@ -134,7 +134,9 @@
   .related div { display: flex; flex-wrap: wrap; gap: 4px 13px; align-items: baseline; }
   .related span { color: var(--muted); }
   .form-note { color: var(--muted); font-size: 12px; margin-top: 12px; }
-  .error { margin-top: 8px; color: var(--red); font-size: 13px; }
+  .import-list { margin: 10px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.6; }
+  .import-list li { overflow-wrap: anywhere; }
+  .error { margin-top: 8px; white-space: pre-line; color: var(--red); font-size: 13px; }
   .toast { position: fixed; z-index: 2; inset: auto 16px 16px auto; max-width: min(450px,calc(100vw - 32px)); background: var(--navy); color: white; border-radius: 8px; padding: 9px 14px; box-shadow: 0 8px 24px #172b3a35; }
   .toast:empty { display: none; }
   @media(max-width: 1120px) { .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); } }
@@ -170,7 +172,9 @@
         <h1 id="page-title">대시보드</h1>
         <div class="actions">
           <button class="button" data-action="clear">예시 비우기</button>
+          <button class="button" data-action="import">CSV 불러오기</button>
           <button class="button" data-action="csv">CSV 내보내기</button>
+          <input type="file" id="csv-file" accept=".csv,text/csv" aria-label="불러올 CSV 파일" hidden>
           <button class="button primary" data-action="add">+ 항목 추가</button>
         </div>
       </header>
@@ -191,6 +195,7 @@
     warning: '<path d="M10.3 4.5a2 2 0 0 1 3.4 0l7.2 12.4a2 2 0 0 1-1.7 3H4.8a2 2 0 0 1-1.7-3l7.2-12.4ZM12 9v4m0 3h.01"/>',
     search: '<circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/>',
     calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4m8-4v4"/>',
+    upload: '<path d="M12 15V3m-4 4 4-4 4 4M4 16v4h16v-4"/>',
     download: '<path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/>'
   };
   const icon = name => `<svg aria-hidden="true" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${iconPaths[name]}</svg>`;
@@ -277,6 +282,7 @@
   const confirmation = document.querySelector('#confirmation');
   const toast = document.querySelector('#toast');
   const storageStatus = document.querySelector('#storage-status');
+  const csvFile = document.querySelector('#csv-file');
   const clearButton = document.querySelector('[data-action="clear"]');
   let currentPage = 'dashboard';
   let toastTimer;
@@ -588,10 +594,10 @@
     form.elements.namedItem('id').focus();
   }
 
-  function nextId(kind, row) {
+  function nextId(kind, row, rows = data[kind]) {
     const prefix = kind === 'hardware' ? assetPrefixes[row.kind] : kind === 'software' ? 'SW' : 'NET';
     const pattern = new RegExp(`^${prefix}-(\\d+)$`);
-    const highest = data[kind].reduce((max, entry) => {
+    const highest = rows.reduce((max, entry) => {
       const suffix = Number(entry.id.match(pattern)?.[1]);
       return Number.isSafeInteger(suffix) && suffix < Number.MAX_SAFE_INTEGER ? Math.max(max, suffix) : max;
     }, 0);
@@ -722,6 +728,193 @@
     notify('전체 대장을 CSV로 내보냈습니다.');
   }
 
+  function decodeCsv(buffer) {
+    // 엑셀의 'CSV UTF-8'과 일반 'CSV'(한국어 Windows) 형식을 모두 읽습니다.
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    } catch {
+      try {
+        return new TextDecoder('euc-kr', { fatal: true }).decode(buffer);
+      } catch {
+        throw new Error('파일의 글자 형식을 읽을 수 없습니다. 엑셀에서 ‘CSV UTF-8’로 저장해 주세요.');
+      }
+    }
+  }
+
+  function parseCsv(text) {
+    const source = text.replace(/^\ufeff/, '');
+    const rows = [];
+    let cells = [], cell = '', quoted = false, line = 1, start = 1;
+    const endRow = () => {
+      cells.push(cell);
+      if (cells.some(value => value.trim())) rows.push({ line: start, cells });
+      cells = [];
+      cell = '';
+    };
+    for (let index = 0; index < source.length; index += 1) {
+      const character = source[index];
+      if (character === '\n') line += 1;
+      if (quoted) {
+        if (character !== '"') cell += character;
+        else if (source[index + 1] === '"') { cell += '"'; index += 1; }
+        else quoted = false;
+      } else if (character === '"' && cell === '') quoted = true;
+      else if (character === ',') { cells.push(cell); cell = ''; }
+      else if (character === '\n') { endRow(); start = line; }
+      else if (character !== '\r') cell += character;
+    }
+    if (quoted) throw new Error('CSV의 따옴표가 닫히지 않았습니다. 파일을 확인해 주세요.');
+    endRow();
+    return rows;
+  }
+
+  function normalizedDate(value) {
+    const match = value.match(/^(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})\.?$/);
+    if (!match) return null;
+    const date = `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
+    const time = Date.parse(date + 'T00:00:00Z');
+    return Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== date ? null : date;
+  }
+
+  // CSV 행을 대장별 값으로 바꿉니다. 자동 계산 열(보증 알림, 잔여수 등)은 무시합니다.
+  function readImport(rows) {
+    if (rows.length < 2) throw new Error('불러올 항목이 없습니다.');
+    const headers = rows[0].cells.map(value => value.trim());
+    if (!headers.includes('대장')) throw new Error('첫 행에 ‘대장’ 열이 없습니다. ‘CSV 내보내기’로 받은 파일의 양식을 사용해 주세요.');
+    const repeated = headers.find((name, index) => name && headers.indexOf(name) !== index);
+    if (repeated) throw new Error(`‘${repeated}’ 열이 두 번 있습니다.`);
+    const errors = [];
+    const records = [];
+    const seen = new Set();
+    for (const { line, cells } of rows.slice(1)) {
+      const cellAt = name => {
+        const text = (cells[headers.indexOf(name)] ?? '').trim();
+        return /^'\s*[=+@-]/.test(text) ? text.slice(1) : text;
+      };
+      const fail = message => errors.push(`${line}행: ${message}`);
+      const ledger = cellAt('대장');
+      const kind = Object.keys(schemas).find(key => [pageNames[key], schemas[key].label].includes(ledger));
+      if (!kind) { fail(`‘대장’은 ${Object.keys(schemas).map(key => pageNames[key]).join(', ')} 중 하나여야 합니다.`); continue; }
+      if (!headers.includes(schemas[kind].idLabel)) { fail(`‘${schemas[kind].idLabel}’ 열이 없습니다.`); continue; }
+      const values = {};
+      for (const [key, label, type = 'text'] of schemas[kind].fields) {
+        if (!headers.includes(label)) continue;
+        let value = cellAt(label);
+        if (type === 'assets') {
+          value = [...new Set(value.split(/[,;\n]/).map(id => id.trim().toUpperCase()).filter(Boolean))];
+        } else if (type === 'asset') {
+          value = value.toUpperCase();
+        } else if (type === 'number') {
+          const count = /^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(value) ? Number(value.replaceAll(',', '')) : NaN;
+          if (!(count <= 9999999)) fail(`‘${label}’에 0 이상의 정수를 입력해 주세요.`);
+          value = count;
+        } else if (type === 'date') {
+          const date = value ? normalizedDate(value) : '';
+          if (date === null) fail(`‘${label}’ 날짜를 2027-01-31 형식으로 입력해 주세요.`);
+          value = date;
+        } else if (Array.isArray(type)) {
+          if (!type.includes(value)) fail(`‘${label}’은(는) ${type.join(', ')} 중 하나여야 합니다.`);
+        } else {
+          if (key === 'id') value = value.toUpperCase();
+          if (key === 'ip') value = normalizedIp(value);
+          const limit = { id: 40, owner: 30, note: 500 }[key] ?? 100;
+          if (value.length > limit) fail(`‘${label}’은(는) ${limit}자까지 입력할 수 있습니다.`);
+          if (['id', 'owner'].includes(key) && !/^[A-Za-z0-9_-]*$/.test(value)) fail(`‘${label}’에는 영문, 숫자, -, _만 쓸 수 있습니다.`);
+          if (key === 'name' && !value) fail(`‘${label}’을(를) 입력해 주세요.`);
+          if (hasSensitivePattern(value)) fail(`‘${label}’에서 개인정보 또는 라이선스 키 형식이 감지되었습니다.`);
+        }
+        values[key] = value;
+      }
+      if (values.id) {
+        const mark = kind + '/' + values.id;
+        if (seen.has(mark)) fail(`${values.id}이(가) 파일 안에 두 번 있습니다.`);
+        seen.add(mark);
+      }
+      records.push({ kind, line, values });
+    }
+    return { records, errors };
+  }
+
+  // replace가 아니면 같은 번호는 파일에 있는 열만 바꾸고, 없는 번호는 추가합니다.
+  function planImport({ records, errors: readErrors }, replace) {
+    const errors = [...readErrors];
+    const next = Object.fromEntries(Object.keys(schemas).map(kind => [kind, replace ? [] : [...data[kind]]]));
+    const count = { added: 0, updated: 0, same: 0 };
+    const placed = [];
+    for (const record of [...records].sort((left, right) => Number(!left.values.id) - Number(!right.values.id))) {
+      const { kind, line, values } = record;
+      const { fields } = schemas[kind];
+      const existing = values.id ? data[kind].find(row => row.id === values.id) : undefined;
+      const row = {};
+      for (const [key, label, type] of fields) {
+        if (key in values) row[key] = values[key];
+        else if (existing) row[key] = existing[key];
+        else if (type === 'number' || Array.isArray(type) || key === 'name') errors.push(`${line}행: 새 항목에는 ‘${label}’ 열이 필요합니다.`);
+        else row[key] = type === 'assets' ? [] : '';
+      }
+      if (!row.id) row.id = nextId(kind, row, next[kind]);
+      const same = existing && fields.every(([key]) => JSON.stringify(row[key]) === JSON.stringify(existing[key]));
+      const result = same ? existing : row;
+      count[same ? 'same' : existing ? 'updated' : 'added'] += 1;
+      const position = next[kind].findIndex(entry => entry.id === row.id);
+      if (position < 0) next[kind].push(result);
+      else next[kind][position] = result;
+      placed.push({ line, kind, row });
+    }
+    const assets = new Set(next.hardware.map(row => row.id));
+    for (const { line, kind, row } of placed) {
+      const links = kind === 'software' ? row.assets : kind === 'network' && row.asset ? [row.asset] : [];
+      for (const id of links) if (!assets.has(id)) errors.push(`${line}행: 연결된 자산번호 ${id}이(가) 비품 대장에 없습니다.`);
+    }
+    return { next, count, errors };
+  }
+
+  function errorText(errors) {
+    return errors.slice(0, 8).join('\n') + (errors.length > 8 ? `\n외 ${errors.length - 8}건` : '');
+  }
+
+  function showImportErrors(errors) {
+    confirmation.innerHTML = `<div class="modal-head"><h2 id="confirm-title">불러오지 못했습니다</h2></div>
+      <div class="modal-body"><p>기존 대장은 바뀌지 않았습니다. 아래 내용을 고친 뒤 다시 불러와 주세요.</p>
+        <p class="error" role="alert">${escapeHtml(errorText(errors))}</p></div>
+      <div class="modal-foot"><div class="actions"><button class="button" data-close="confirmation" autofocus>닫기</button></div></div>`;
+    confirmation.showModal();
+  }
+
+  function showImport(fileName, parsed) {
+    const merge = planImport(parsed, false);
+    if (merge.errors.length) return showImportErrors(merge.errors);
+    const replace = planImport(parsed, true);
+    const changes = Object.keys(schemas).map(kind =>
+      `<li>${pageNames[kind]}: 현재 ${number(data[kind].length)}건 → ${number(replace.next[kind].length)}건</li>`).join('');
+    confirmation.innerHTML = `<div class="modal-head"><h2 id="confirm-title">CSV 불러오기</h2></div>
+      <div class="modal-body">
+        <p>${escapeHtml(fileName)}</p>
+        <p><strong>추가·갱신</strong>: 새 항목 ${number(merge.count.added)}건 추가, ${number(merge.count.updated)}건 갱신, ${number(merge.count.same)}건 변경 없음. 파일에 없는 항목은 그대로 둡니다.</p>
+        <p><strong>전체 교체</strong>: 지금 대장을 모두 지우고 파일 내용으로 바꿉니다. 되돌릴 수 없으니 먼저 CSV로 내보내 두세요.</p>
+        <ul class="import-list">${changes}</ul>
+        <p class="error" role="alert" hidden></p>
+      </div>
+      <div class="modal-foot"><div class="actions">
+        <button class="button" data-close="confirmation" autofocus>취소</button>
+        <button class="button danger" id="import-replace">전체 교체</button>
+        <button class="button primary" id="import-merge">추가·갱신</button>
+      </div></div>`;
+    const apply = ({ next, errors }) => {
+      const failed = errors.length ? errorText(errors) : commit(next) ? '' : '저장하지 못했습니다. 브라우저 저장소를 확인해 주세요.';
+      if (!failed) {
+        confirmation.close();
+        return notify('CSV를 불러왔습니다.');
+      }
+      const error = confirmation.querySelector('.error');
+      error.hidden = false;
+      error.textContent = failed;
+    };
+    confirmation.querySelector('#import-merge').addEventListener('click', () => apply(merge));
+    confirmation.querySelector('#import-replace').addEventListener('click', () => apply(replace));
+    confirmation.showModal();
+  }
+
   document.addEventListener('click', event => {
     const target = event.target.closest('[data-page], [data-open], [data-action], [data-close]');
     if (!target) return;
@@ -736,6 +929,7 @@
     if (action === 'add') showEditor(schemas[currentPage] ? currentPage : 'hardware');
     if (action === 'clear') clearExamples();
     if (action === 'csv') downloadCsv();
+    if (action === 'import') csvFile.click();
   });
 
   for (const dialog of [editor, confirmation]) {
@@ -746,8 +940,21 @@
     });
   }
 
+  csvFile.addEventListener('change', async () => {
+    const [file] = csvFile.files;
+    csvFile.value = '';
+    if (!file) return;
+    try {
+      if (file.size > 5_000_000) throw new Error('5MB 이하의 CSV 파일만 불러올 수 있습니다.');
+      showImport(file.name, readImport(parseCsv(decodeCsv(await file.arrayBuffer()))));
+    } catch (error) {
+      showImportErrors([error.message]);
+    }
+  });
+
   document.querySelector('#brand-icon').innerHTML = icon('grid');
   document.querySelector('[data-action="csv"]').insertAdjacentHTML('afterbegin', icon('download'));
+  document.querySelector('[data-action="import"]').insertAdjacentHTML('afterbegin', icon('upload'));
   render();
 </script>
 </body>
