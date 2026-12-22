@@ -137,6 +137,21 @@
   .error { margin-top: 8px; color: var(--red); font-size: 13px; }
   .toast { position: fixed; z-index: 2; inset: auto 16px 16px auto; max-width: min(450px,calc(100vw - 32px)); background: var(--navy); color: white; border-radius: 8px; padding: 9px 14px; box-shadow: 0 8px 24px #172b3a35; }
   .toast:empty { display: none; }
+  .toast button { margin-left: 12px; background: #2f4a63; color: #fff; border: 0; border-radius: 6px; padding: 3px 10px; font-weight: 700; }
+  .alert-item { display: flex; align-items: center; gap: 8px; padding-right: 14px; border-bottom: 1px solid #edf0f3; background: #fff; }
+  .alert-item:last-child { border-bottom: 0; }
+  .alert-item .alert-row { flex: 1; min-width: 0; border-bottom: 0; }
+  .button.quick { min-height: 32px; padding: 4px 10px; font-size: 12px; white-space: nowrap; }
+  th button.sort { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+  th button.sort:focus-visible { outline: 2px solid #258c82; outline-offset: 2px; }
+  .sort-mark { color: #8aa0ad; font-size: 11px; }
+  th[aria-sort="ascending"] .sort-mark, th[aria-sort="descending"] .sort-mark { color: #155f59; }
+  .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; }
+  .span2 { grid-column: 1 / -1; }
+  .import-summary { display: grid; gap: 6px; font-size: 14px; }
+  .import-summary ul { margin: 2px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+  .mode-pick { display: grid; gap: 6px; margin-top: 14px; font-size: 13px; }
+  .mode-pick label { display: flex; align-items: center; gap: 8px; }
   @media(max-width: 1120px) { .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); } }
   @media(max-width: 880px) {
     .app { grid-template-columns: minmax(0,1fr); }
@@ -171,6 +186,8 @@
         <div class="actions">
           <button class="button" data-action="clear">예시 비우기</button>
           <button class="button" data-action="csv">CSV 내보내기</button>
+          <button class="button" data-action="import">CSV 불러오기</button>
+          <input type="file" id="import-file" accept=".csv,text/csv" hidden>
           <button class="button primary" data-action="add">+ 항목 추가</button>
         </div>
       </header>
@@ -298,10 +315,22 @@
     return sampleData();
   }
 
-  function notify(message) {
+  // undo: 바꾸기 직전의 대장 전체. 넘기면 알림에 '되돌리기' 버튼이 붙는다.
+  function notify(message, undo) {
     clearTimeout(toastTimer);
     toast.textContent = message;
-    toastTimer = setTimeout(() => { toast.textContent = ''; }, 4200);
+    if (undo) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '되돌리기';
+      button.addEventListener('click', () => {
+        clearTimeout(toastTimer);
+        toast.textContent = '';
+        if (commit(undo)) notify('되돌렸습니다.');
+      });
+      toast.append(button);
+    }
+    toastTimer = setTimeout(() => { toast.textContent = ''; }, undo ? 8000 : 4200);
   }
 
   function commit(next) {
@@ -344,7 +373,7 @@
 
   function warnings(counts) {
     const entries = [];
-    const push = (kind, row, title, detail, label, tone) => entries.push({ kind, id: row.id, title, detail, label, tone });
+    const push = (kind, row, title, detail, label, tone, quick = '') => entries.push({ kind, id: row.id, title, detail, label, tone, quick });
     for (const row of data.network) {
       if (counts.get(normalizedIp(row.ip)) > 1) {
         push('network', row, '중복 IP', [row.ip, row.id, row.asset].filter(Boolean).join(' · '), '중복', 'bad');
@@ -353,12 +382,12 @@
     for (const row of data.software) {
       if (row.used > row.owned) push('software', row, row.name + ' 초과 설치', `${row.id} · 사용 ${row.used} / 보유 ${row.owned}`, '초과설치', 'bad');
       const status = dateStatus(row.renewal);
-      if (['bad', 'warn'].includes(status.tone)) push('software', row, row.name + ' 갱신', [row.id, row.renewal].join(' · '), status.label, status.tone);
+      if (['bad', 'warn'].includes(status.tone)) push('software', row, row.name + ' 갱신', [row.id, row.renewal].join(' · '), status.label, status.tone, 'renew');
     }
     for (const row of data.hardware) {
       const status = dateStatus(row.warranty);
       if (['bad', 'warn'].includes(status.tone)) push('hardware', row, row.id + ' 보증', [row.model, row.warranty].filter(Boolean).join(' · '), status.label, status.tone);
-      if (row.status === '수리') push('hardware', row, row.id + ' 수리 점검', row.note || row.model, '수리', 'warn');
+      if (row.status === '수리') push('hardware', row, row.id + ' 수리 점검', row.note || row.model, '수리', 'warn', 'repaired');
     }
     return entries.sort((left, right) => Number(right.tone === 'bad') - Number(left.tone === 'bad'));
   }
@@ -376,11 +405,43 @@
 
   function alertList(entries) {
     if (!entries.length) return empty('현재 점검이 필요한 항목이 없습니다.');
-    return entries.map(entry => `<button type="button" class="alert-row" ${openAttributes(entry.kind, entry.id)}>
+    const quickLabel = { renew: '갱신일 +1년', repaired: '수리 완료' };
+    return entries.map(entry => `<div class="alert-item"><button type="button" class="alert-row" ${openAttributes(entry.kind, entry.id)}>
       <span class="alert-icon ${entry.tone}">${icon(pageIcons[entry.kind])}</span>
       <span class="alert-detail"><strong>${escapeHtml(entry.title)}</strong><small>${escapeHtml(entry.detail)}</small></span>
       ${badge(entry.label, entry.tone)}
+    </button>${entry.quick ? `<button type="button" class="button quick" data-quick="${entry.quick}" data-kind="${entry.kind}" data-id="${escapeHtml(entry.id)}">${quickLabel[entry.quick]}</button>` : ''}</div>`).join('');
+  }
+
+  function addYear(value) {
+    const [year, month, day] = value.split('-').map(Number);
+    return new Date(Date.UTC(year + 1, month - 1, day)).toISOString().slice(0, 10);
+  }
+
+  // 경고 옆 버튼: 갱신일 1년 연장, 수리 완료(→ 사용중). 되돌리기 가능.
+  function quickFix(action, kind, id) {
+    const row = data[kind]?.find(entry => entry.id === id);
+    if (!row) return;
+    const before = data;
+    const changed = action === 'renew' ? { ...row, renewal: addYear(row.renewal) } : { ...row, status: '사용중' };
+    if (commit({ ...data, [kind]: data[kind].map(entry => entry === row ? changed : entry) })) {
+      notify(action === 'renew' ? `${row.name} 갱신일을 ${changed.renewal}로 바꿨습니다.` : `${row.id} 상태를 사용중으로 바꿨습니다.`, before);
+    }
+  }
+
+  function departmentPanel() {
+    const counts = new Map();
+    for (const row of data.hardware) counts.set(row.department || '', (counts.get(row.department || '') ?? 0) + 1);
+    const rows = [...counts].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0], 'ko'));
+    const most = Math.max(1, ...rows.map(([, count]) => count));
+    const bars = rows.map(([name, count]) => `<button class="chart-row" data-dept="${escapeHtml(name)}">
+      <span class="chart-label"><strong>${escapeHtml(name || '부서 미지정')}</strong><span class="chart-count">${number(count)}대</span></span>
+      <span class="track" aria-hidden="true"><span style="width:${count / most * 100}%"></span></span>
     </button>`).join('');
+    return `<section class="panel span2">
+      <div class="panel-head"><div><h2>부서별 비품 보유 현황</h2><p>부서를 선택하면 그 부서의 비품 목록을 엽니다.</p></div></div>
+      ${bars ? `<div class="chart">${bars}</div>` : empty('등록된 비품이 없습니다.')}
+    </section>`;
   }
 
   function dashboard(entries) {
@@ -418,6 +479,7 @@
         <div class="panel-head"><div><h2>즉시 점검 경고</h2><p>항목을 선택하면 수정 화면이 열립니다.</p></div><button class="text-button" data-page="alerts">전체 보기 →</button></div>
         ${alertList(entries.slice(0, 6))}
       </section>
+      ${departmentPanel()}
     </div>`;
   }
 
@@ -487,25 +549,58 @@
         <select id="filter" aria-label="${filterLabel} 필터"><option value="">${filterLabel} 전체</option>
           ${states[kind].map(state => `<option>${state}</option>`).join('')}
         </select>
+        <label class="check"><input type="checkbox" id="only-warn"> 경고만 보기</label>
+        <button type="button" class="button" data-action="csv-view">${icon('download')} 이 목록 CSV</button>
         <p id="row-count" role="status"></p>
       </div>
       <div class="scroll" role="region" aria-label="${pageNames[kind]} 테이블" tabindex="0"><table aria-label="${pageNames[kind]} 대장"><thead></thead><tbody></tbody></table></div>
     </section>`;
     content.querySelector('#search').addEventListener('input', () => renderRows(kind));
     content.querySelector('#filter').addEventListener('change', () => renderRows(kind));
+    content.querySelector('#only-warn').addEventListener('change', () => renderRows(kind));
+    content.querySelector('thead').addEventListener('click', event => {
+      const button = event.target.closest('[data-sort]');
+      if (!button) return;
+      const index = Number(button.dataset.sort);
+      const current = sortState[kind];
+      // 같은 열을 누를 때마다 오름차순 → 내림차순 → 원래 순서
+      sortState[kind] = !current || current.index !== index ? { index, dir: 1 } : current.dir === 1 ? { index, dir: -1 } : null;
+      renderRows(kind);
+      content.querySelector(`[data-sort="${index}"]`)?.focus();
+    });
     renderRows(kind);
   }
 
+  const sortState = {};
+  let lastView = null;
+
+  function compareValues(left, right) {
+    const blankLeft = left === '' || left == null, blankRight = right === '' || right == null;
+    if (blankLeft || blankRight) return Number(blankLeft) - Number(blankRight);
+    if (typeof left === 'number' && typeof right === 'number') return left - right;
+    return String(left).localeCompare(String(right), 'ko', { numeric: true });
+  }
+
   function renderRows(kind) {
-    const fields = columns(kind, ipCounts());
+    const counts = ipCounts();
+    const fields = columns(kind, counts);
     const query = content.querySelector('#search').value.trim().toLowerCase();
     const selection = content.querySelector('#filter').value;
+    const onlyWarn = content.querySelector('#only-warn').checked;
+    const flagged = new Set(warnings(counts).filter(entry => entry.kind === kind).map(entry => entry.id));
+    const sort = sortState[kind];
     const rows = data[kind]
       .filter(row => !selection || row[schemas[kind].filter] === selection)
+      .filter(row => !onlyWarn || flagged.has(row.id))
       .map(row => ({ row, cells: fields.map(([, value]) => value(row)) }))
       .filter(({ cells }) => cells.some(cell => String(cell.value).toLowerCase().includes(query)));
+    if (sort) rows.sort((left, right) => compareValues(left.cells[sort.index].value, right.cells[sort.index].value) * sort.dir);
+    lastView = { kind, fields, rows: rows.map(({ row }) => row) };
     content.querySelector('#row-count').textContent = `${number(rows.length)} / ${number(data[kind].length)}건`;
-    content.querySelector('thead').innerHTML = `<tr>${fields.map(([name]) => `<th scope="col">${name}</th>`).join('')}</tr>`;
+    content.querySelector('thead').innerHTML = `<tr>${fields.map(([name], index) => {
+      const state = sort?.index === index ? (sort.dir > 0 ? 'ascending' : 'descending') : 'none';
+      return `<th scope="col" aria-sort="${state}"><button type="button" class="sort" data-sort="${index}">${name}<span class="sort-mark" aria-hidden="true">${state === 'ascending' ? '▲' : state === 'descending' ? '▼' : '↕'}</span></button></th>`;
+    }).join('')}</tr>`;
     content.querySelector('tbody').innerHTML = rows.map(({ row, cells }) => `<tr ${openAttributes(kind, row.id)}>
       ${cells.map((cell, index) => `<td${cell.wrap ? ' class="wrap"' : ''}>${index === 0
         ? `<button class="text-button" ${openAttributes(kind, row.id)} aria-label="${escapeHtml(row.id)} 수정">${escapeHtml(row.id)}</button>`
@@ -584,14 +679,15 @@
       saveRecord(kind, row, form);
     });
     if (row) editor.querySelector('#delete-record').addEventListener('click', () => confirmDelete(kind, row.id));
+    editor.dataset.initial = formSnapshot(form);
     if (!editor.open) editor.showModal();
     form.elements.namedItem('id').focus();
   }
 
-  function nextId(kind, row) {
+  function nextId(kind, row, list = data[kind]) {
     const prefix = kind === 'hardware' ? assetPrefixes[row.kind] : kind === 'software' ? 'SW' : 'NET';
     const pattern = new RegExp(`^${prefix}-(\\d+)$`);
-    const highest = data[kind].reduce((max, entry) => {
+    const highest = list.reduce((max, entry) => {
       const suffix = Number(entry.id.match(pattern)?.[1]);
       return Number.isSafeInteger(suffix) && suffix < Number.MAX_SAFE_INTEGER ? Math.max(max, suffix) : max;
     }, 0);
@@ -670,33 +766,232 @@
     confirmation.showModal();
   }
 
+  function formSnapshot(form) {
+    return new URLSearchParams(new FormData(form)).toString();
+  }
+
+  function editorDirty() {
+    const form = editor.querySelector('form');
+    return editor.open && !!form && formSnapshot(form) !== editor.dataset.initial;
+  }
+
+  // 수정 창에 저장하지 않은 변경이 있으면 버릴지 먼저 묻는다
+  function guardEditor(then) {
+    if (!editorDirty()) return then();
+    confirmAction('저장하지 않은 변경', '수정한 내용이 아직 저장되지 않았습니다. 버리고 계속할까요?', '버리고 계속', () => {
+      then();
+      return true;
+    });
+  }
+
   function confirmDelete(kind, id) {
     const related = kind === 'hardware' && (data.software.some(row => row.assets.includes(id)) || data.network.some(row => row.asset === id));
     confirmAction('항목 삭제', `${id} 항목을 삭제할까요?${related ? ' 연결된 SW 및 네트워크 항목의 자산번호 연결도 해제됩니다.' : ''}`, '삭제', () => {
+      const before = data;
       const next = { ...data, [kind]: data[kind].filter(row => row.id !== id) };
       if (kind === 'hardware') updateLinks(next, value => value === id ? '' : value);
       if (!commit(next)) return false;
       editor.close();
-      notify(`${id} 항목을 삭제했습니다.`);
+      notify(`${id} 항목을 삭제했습니다.`, before);
       return true;
     });
   }
 
   function clearExamples() {
     confirmAction('예시 데이터 비우기', '초기 예시 항목과 해당 자산 연결을 제거합니다. 직접 추가하거나 수정한 항목은 보관합니다.', '예시 비우기', () => {
+      const before = data;
       const next = Object.fromEntries(Object.entries(data).map(([kind, rows]) => [kind, rows.filter(row => !row.sample)]));
       const retained = new Set(next.hardware.map(row => row.id));
       updateLinks(next, id => retained.has(id) ? id : '');
       if (!commit(next)) return false;
-      notify('예시 데이터를 비웠습니다.');
+      notify('예시 데이터를 비웠습니다.', before);
       return true;
     });
   }
+
+  /* ---------- CSV 불러오기 (내보낸 백업 파일 또는 같은 열 이름의 엑셀 목록) ---------- */
+  const kindByName = Object.assign(
+    { 하드웨어: 'hardware', SW: 'software', 라이선스: 'software', 라이센스: 'software', 'SW 라이센스': 'software', 네트워크: 'network', IP: 'network' },
+    Object.fromEntries(Object.keys(schemas).flatMap(kind => [[pageNames[kind], kind], [schemas[kind].label, kind]])));
+
+  function parseCsvText(text) {
+    const rows = [];
+    let row = [], cell = '', quoted = false;
+    for (let index = 0; index < text.length; index++) {
+      const character = text[index];
+      if (quoted) {
+        if (character === '"' && text[index + 1] === '"') { cell += '"'; index++; }
+        else if (character === '"') quoted = false;
+        else cell += character;
+      } else if (character === '"') quoted = true;
+      else if (character === ',') { row.push(cell); cell = ''; }
+      else if (character === '\n' || character === '\r') {
+        if (character === '\r' && text[index + 1] === '\n') index++;
+        row.push(cell); rows.push(row); row = []; cell = '';
+      } else cell += character;
+    }
+    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+    return rows.filter(cells => cells.some(value => value.trim()));
+  }
+
+  function normalizeDate(value) {
+    if (!value) return '';
+    const match = value.match(/^(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})\.?$/);
+    if (!match) return null;
+    const text = `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
+    const time = Date.parse(text + 'T00:00:00Z');
+    return Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== text ? null : text;
+  }
+
+  function importRow(kind, get) {
+    const row = {};
+    for (const [key, label, type = 'text'] of schemas[kind].fields) {
+      const value = get(label);
+      if (type === 'assets') row[key] = value ? value.split(/[,\s]+/).filter(Boolean).map(id => id.toUpperCase()) : [];
+      else if (type === 'asset') row[key] = value.toUpperCase();
+      else if (type === 'number') {
+        const plain = value.replace(/,/g, '') || '0';
+        if (!/^\d{1,7}$/.test(plain)) return `‘${label}’ 숫자 오류`;
+        row[key] = Number(plain);
+      } else if (type === 'date') {
+        const date = normalizeDate(value);
+        if (date === null) return `‘${label}’ 날짜 형식 오류 (예: 2026-12-31)`;
+        row[key] = date;
+      } else if (Array.isArray(type)) {
+        if (value && !type.includes(value)) return `‘${label}’은(는) ${type.join('/')} 중 하나여야 함`;
+        row[key] = value || type[0];
+      } else row[key] = value.slice(0, type === 'textarea' ? 500 : 100);
+    }
+    if (row.id && !/^[A-Za-z0-9_-]{1,40}$/.test(row.id)) return '번호는 영문·숫자·-·_만 가능';
+    row.id = row.id.toUpperCase();
+    if (kind === 'hardware' && row.owner && !/^[A-Za-z0-9_-]{1,30}$/.test(row.owner)) return '사용자 코드는 영문·숫자만 가능 (실명 불가)';
+    if (kind === 'software' && !row.name) return '소프트웨어명이 비어 있음';
+    if (kind === 'network') row.ip = normalizedIp(row.ip);
+    const sensitive = schemas[kind].fields.find(([key, , type]) => typeof row[key] === 'string' && !['date', 'asset'].includes(type) && hasSensitivePattern(row[key]));
+    if (sensitive) return `‘${sensitive[1]}’에 개인정보·라이선스 키 형식`;
+    return row;
+  }
+
+  function readImport(text, fallbackKind) {
+    const [head, ...body] = parseCsvText(text);
+    if (!head) return { error: '내용이 없는 파일입니다.' };
+    const headers = head.map(value => value.trim());
+    const kindColumn = headers.indexOf('대장');
+    if (kindColumn < 0 && !fallbackKind) return { error: '‘대장’ 열이 없습니다. 비품·SW·네트워크 화면에서 불러오면 그 대장으로 등록합니다.' };
+    if (body.length > 5000) return { error: '한 번에 5,000행까지 불러올 수 있습니다.' };
+    const records = { hardware: [], software: [], network: [] }, skipped = [], seen = new Set();
+    body.forEach((cells, index) => {
+      const get = label => {
+        const at = headers.indexOf(label);
+        let value = at < 0 ? '' : String(cells[at] ?? '').trim();
+        if (/^'[=+@\-\t]/.test(value)) value = value.slice(1); // 내보낼 때 붙인 수식 방지 따옴표 제거
+        return value;
+      };
+      const kind = kindColumn < 0 ? fallbackKind : kindByName[get('대장')];
+      if (!kind) return skipped.push(`${index + 2}행: 대장 이름을 알 수 없음`);
+      const row = importRow(kind, get);
+      if (typeof row === 'string') return skipped.push(`${index + 2}행: ${row}`);
+      if (row.id && seen.has(kind + row.id)) return skipped.push(`${index + 2}행: ${row.id} 번호가 파일에 두 번 있음`);
+      if (row.id) seen.add(kind + row.id);
+      records[kind].push(row);
+    });
+    return { records, skipped };
+  }
+
+  function applyImport(records, mode) {
+    const next = {};
+    for (const kind of Object.keys(schemas)) {
+      const rows = mode === 'replace' ? [] : [...data[kind]];
+      for (const incoming of records[kind]) {
+        const row = { ...incoming, id: incoming.id || nextId(kind, incoming, rows) };
+        const at = rows.findIndex(entry => entry.id === row.id);
+        if (at >= 0) rows[at] = row; else rows.push(row);
+      }
+      next[kind] = rows;
+    }
+    return next;
+  }
+
+  function showImportPreview(fileName, { records, skipped }) {
+    const total = Object.values(records).reduce((sum, rows) => sum + rows.length, 0);
+    const counted = Object.keys(schemas).map(kind => `${schemas[kind].label} ${number(records[kind].length)}건`).join(' · ');
+    const effect = mode => {
+      if (mode === 'replace') return `지금 대장을 모두 지우고 ${number(total)}건으로 바꿉니다.`;
+      const updates = Object.keys(schemas).reduce((sum, kind) => sum + records[kind].filter(row => row.id && data[kind].some(entry => entry.id === row.id)).length, 0);
+      return `새로 추가 ${number(total - updates)}건 · 같은 번호 덮어쓰기 ${number(updates)}건`;
+    };
+    confirmation.innerHTML = `<div class="modal-head"><h2 id="confirm-title">CSV 불러오기</h2></div>
+      <div class="modal-body">
+        <div class="import-summary">
+          <strong>${escapeHtml(fileName)}</strong>
+          <span>${counted}</span>
+          <span id="import-effect">${effect('merge')}</span>
+          ${skipped.length ? `<span>건너뜀 ${number(skipped.length)}건</span><ul>${skipped.slice(0, 5).map(item => `<li>${escapeHtml(item)}</li>`).join('')}${skipped.length > 5 ? `<li>외 ${number(skipped.length - 5)}건</li>` : ''}</ul>` : ''}
+        </div>
+        <div class="mode-pick" role="radiogroup" aria-label="불러오기 방식">
+          <label><input type="radio" name="import-mode" value="merge" checked> 합치기 — 같은 번호는 파일 내용으로 바꾸고 나머지는 추가</label>
+          <label><input type="radio" name="import-mode" value="replace"> 전체 바꾸기 — 지금 대장을 모두 지우고 파일 내용만 남김</label>
+        </div>
+        <p class="form-note">불러온 뒤에도 알림의 ‘되돌리기’로 이전 상태로 돌릴 수 있습니다.</p>
+        <p class="error" role="alert" hidden></p>
+      </div>
+      <div class="modal-foot"><div class="actions">
+        <button class="button" data-close="confirmation" autofocus>취소</button>
+        <button class="button primary" id="confirm-action" ${total ? '' : 'disabled'}>불러오기</button>
+      </div></div>`;
+    confirmation.querySelectorAll('[name="import-mode"]').forEach(radio => radio.addEventListener('change', () => {
+      confirmation.querySelector('#import-effect').textContent = effect(radio.value);
+    }));
+    confirmation.querySelector('#confirm-action').addEventListener('click', () => {
+      const mode = confirmation.querySelector('[name="import-mode"]:checked').value;
+      const before = data;
+      if (commit(applyImport(records, mode))) {
+        confirmation.close();
+        notify(`CSV에서 ${number(total)}건을 불러왔습니다.`, before);
+      } else {
+        const error = confirmation.querySelector('.error');
+        error.hidden = false;
+        error.textContent = '저장하지 못했습니다. 브라우저 저장소를 확인해 주세요.';
+      }
+    });
+    confirmation.showModal();
+  }
+
+  const importFile = document.querySelector('#import-file');
+  importFile.addEventListener('change', async () => {
+    const file = importFile.files[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) return notify('5MB보다 큰 파일은 불러올 수 없습니다.');
+    const buffer = await file.arrayBuffer();
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
+    catch { text = new TextDecoder('euc-kr').decode(buffer); } // 엑셀 기본 CSV(CP949)
+    const result = readImport(text.replace(/^\ufeff/, ''), schemas[currentPage] ? currentPage : null);
+    if (result.error) return notify(result.error);
+    showImportPreview(file.name, result);
+  });
 
   function csvCell(value) {
     let text = String(value ?? '');
     if (typeof value === 'string' && /^(?:\s*[=+@-]|[\t\r\n])/.test(text)) text = "'" + text;
     return '"' + text.replace(/"/g, '""') + '"';
+  }
+
+  function dateStamp() {
+    const today = new Date();
+    return `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, '0')}${String(today.getDate()).padStart(2, '0')}`;
+  }
+
+  function saveCsv(rows, fileName) {
+    const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob(['\ufeff', csv], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function downloadCsv() {
@@ -710,41 +1005,61 @@
         rows.push([pageNames[kind], ...headers.slice(1).map(header => values.get(header))]);
       }
     }
-    const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
-    const url = URL.createObjectURL(new Blob(['\ufeff', csv], { type: 'text/csv;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = '전산관리_백업.csv';
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    notify('전체 대장을 CSV로 내보냈습니다.');
+    saveCsv(rows, `전산관리_백업_${dateStamp()}.csv`);
+    notify('전체 대장을 CSV로 내보냈습니다. ‘CSV 불러오기’로 다시 복원할 수 있습니다.');
+  }
+
+  // 지금 화면(검색·필터·정렬이 적용된 목록)만 내보내기. ‘대장’ 열이 있어 다시 불러올 수도 있다.
+  function downloadView() {
+    if (!lastView) return;
+    const { kind, fields, rows } = lastView;
+    saveCsv([['대장', ...fields.map(([name]) => name)], ...rows.map(row => [pageNames[kind], ...fields.map(([, getValue]) => getValue(row).value)])],
+      `전산관리_${schemas[kind].label.replace(/\s/g, '')}_${dateStamp()}.csv`);
+    notify(`지금 목록 ${number(rows.length)}건을 CSV로 내보냈습니다.`);
   }
 
   document.addEventListener('click', event => {
-    const target = event.target.closest('[data-page], [data-open], [data-action], [data-close]');
+    const target = event.target.closest('[data-page], [data-open], [data-action], [data-close], [data-quick], [data-dept]');
     if (!target) return;
-    const { page, open, id, action, close } = target.dataset;
+    const { page, open, id, action, close, quick, kind, dept } = target.dataset;
     if (page && page !== currentPage) {
       currentPage = page;
       render();
       navigation.querySelector('[aria-current="page"]').focus();
     }
-    if (open) showEditor(open, id);
-    if (close) document.getElementById(close).close();
+    if (open) guardEditor(() => showEditor(open, id));
+    if (close) close === 'editor' ? guardEditor(() => editor.close()) : document.getElementById(close).close();
+    if (quick) quickFix(quick, kind, id);
+    if (dept !== undefined) {
+      currentPage = 'hardware';
+      render();
+      const search = content.querySelector('#search');
+      search.value = dept;
+      renderRows('hardware');
+      search.focus();
+    }
     if (action === 'add') showEditor(schemas[currentPage] ? currentPage : 'hardware');
     if (action === 'clear') clearExamples();
     if (action === 'csv') downloadCsv();
+    if (action === 'csv-view') downloadView();
+    if (action === 'import') { importFile.value = ''; importFile.click(); }
   });
 
   for (const dialog of [editor, confirmation]) {
     dialog.addEventListener('click', event => {
       const bounds = dialog.getBoundingClientRect();
       if (event.target === dialog && (event.clientX < bounds.left || event.clientX > bounds.right ||
-          event.clientY < bounds.top || event.clientY > bounds.bottom)) dialog.close();
+          event.clientY < bounds.top || event.clientY > bounds.bottom)) {
+        dialog === editor ? guardEditor(() => editor.close()) : dialog.close();
+      }
     });
   }
+  // Esc로 닫을 때도 저장하지 않은 변경을 확인한다
+  editor.addEventListener('cancel', event => {
+    if (!editorDirty()) return;
+    event.preventDefault();
+    guardEditor(() => editor.close());
+  });
 
   document.querySelector('#brand-icon').innerHTML = icon('grid');
   document.querySelector('[data-action="csv"]').insertAdjacentHTML('afterbegin', icon('download'));
